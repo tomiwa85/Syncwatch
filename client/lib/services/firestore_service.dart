@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 class FirestoreService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
@@ -9,12 +10,14 @@ class FirestoreService {
     String hostId, {
     String? ownerEmail,
     String? ownerUsername,
+    String? password, // Optional Password
   }) async {
     await _firestore.collection('rooms').doc(roomId).set({
       'roomId': roomId,
       'hostId': hostId,
       'ownerEmail': ownerEmail,
       'ownerUsername': ownerUsername,
+      'password': password, // Store password
       'createdAt': FieldValue.serverTimestamp(),
       'isPlaying': false,
       'currentTime': 0.0,
@@ -83,8 +86,31 @@ class FirestoreService {
     });
   }
 
+  Future<void> removeHost(String roomId) async {
+    await _firestore.collection('rooms').doc(roomId).update({'hostId': null});
+  }
+
   Future<void> deleteRoom(String roomId) async {
-    await _firestore.collection('rooms').doc(roomId).delete();
+    final roomRef = _firestore.collection('rooms').doc(roomId);
+
+    // 1. Delete 'users' subcollection
+    final usersSnapshot = await roomRef.collection('users').get();
+    for (var doc in usersSnapshot.docs) {
+      await doc.reference.delete();
+    }
+
+    // 2. Delete 'chat' subcollection
+    final chatSnapshot = await roomRef.collection('chat').get();
+    for (var doc in chatSnapshot.docs) {
+      await doc.reference.delete();
+    }
+
+    // 3. Delete 'chat_sessions' subcollection (if it exists, though it might be global)
+    // The user mentioned "chat subcollections". Assuming messages are in 'chat'.
+    // If there were other collections like 'chat_sessions' under room (unlikely based on current file), ignore.
+
+    // 4. Delete the room document itself
+    await roomRef.delete();
   }
 
   // Update Playback State
@@ -111,6 +137,32 @@ class FirestoreService {
       'fileDuration': duration,
       'fileHash': null,
     });
+  }
+
+  // Create User Document
+  Future<void> createUser(
+    String userId,
+    String? email,
+    String? username,
+  ) async {
+    await _firestore.collection('users').doc(userId).set({
+      'email': email,
+      'username': username ?? 'User',
+      'createdAt': FieldValue.serverTimestamp(),
+      'lastActive': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  // Delete User Account and associated Firestore document
+  Future<void> deleteAccount() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+
+    // 1. Delete User Document from Firestore
+    await _firestore.collection('users').doc(user.uid).delete();
+
+    // 2. Delete Auth Account
+    await user.delete();
   }
 
   // Send Chat Message
@@ -152,9 +204,33 @@ class FirestoreService {
     return null;
   }
 
-  Future<List<String>> getActiveRooms() async {
+  Future<List<Map<String, dynamic>>> getActiveRooms() async {
     final snapshot = await _firestore.collection('rooms').get();
-    return snapshot.docs.map((doc) => doc.id).toList();
+    return snapshot.docs.map((doc) {
+      final data = doc.data();
+      final password = data['password'] as String?;
+      return {
+        'roomId': doc.id,
+        'isLocked': password != null && password.isNotEmpty,
+      };
+    }).toList();
+  }
+
+  Stream<List<Map<String, dynamic>>> getActiveRoomsStream() {
+    return _firestore
+        .collection('rooms')
+        .orderBy('createdAt', descending: true)
+        .snapshots()
+        .map((snapshot) {
+          return snapshot.docs.map((doc) {
+            final data = doc.data();
+            final password = data['password'] as String?;
+            return {
+              'roomId': doc.id,
+              'isLocked': password != null && password.isNotEmpty,
+            };
+          }).toList();
+        });
   }
 
   // Get rooms owned by specific email

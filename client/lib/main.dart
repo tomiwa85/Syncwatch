@@ -12,6 +12,7 @@ import 'providers/room_provider.dart';
 import 'providers/call_provider.dart';
 import 'screens/home_screen.dart';
 import 'screens/auth_screen.dart';
+import 'screens/splash_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -21,6 +22,7 @@ void main() async {
     await windowManager.ensureInitialized();
     WindowOptions windowOptions = const WindowOptions(
       size: Size(1280, 720),
+      minimumSize: Size(600, 600),
       center: true,
       title: 'SyncWatch',
     );
@@ -64,21 +66,27 @@ class MyApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF6C63FF),
+          seedColor: const Color(0xFF5540FF), // More Vibrant Electric Indigo
           brightness: Brightness.light,
+          primary: const Color(
+            0xFF5540FF,
+          ), // Force primary to be the vibrant one
         ),
-        scaffoldBackgroundColor: const Color(0xFFF5F5F5),
+        scaffoldBackgroundColor: const Color(0xFFF0F2F5),
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF6C63FF),
+          seedColor: const Color(
+            0xFF7566FF,
+          ), // Slightly lighter for dark mode contrast
           brightness: Brightness.dark,
+          primary: const Color(0xFF7566FF),
         ),
-        scaffoldBackgroundColor: const Color(0xFF121212),
+        scaffoldBackgroundColor: const Color(0xFF0A0E21),
       ),
       themeMode: themeProvider.isDarkMode ? ThemeMode.dark : ThemeMode.light,
-      home: const AuthWrapper(),
+      home: const SplashScreen(nextScreen: AuthWrapper()),
     );
   }
 }

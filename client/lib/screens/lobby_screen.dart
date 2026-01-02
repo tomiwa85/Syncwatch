@@ -17,7 +17,8 @@ class _LobbyScreenState extends State<LobbyScreen> {
 
   Future<void> _pickFile() async {
     FilePickerResult? result = await FilePicker.platform.pickFiles(
-      type: FileType.video,
+      type: FileType.custom,
+      allowedExtensions: ['mp4', 'mkv', 'avi', 'mov', 'webm'],
     );
 
     if (result != null) {
@@ -81,8 +82,12 @@ class _LobbyScreenState extends State<LobbyScreen> {
             end: Alignment.bottomRight,
             colors:
                 isDark
-                    ? [const Color(0xFF1A1A2E), const Color(0xFF16213E)]
-                    : [const Color(0xFFE0EAFC), const Color(0xFFCFDEF3)],
+                    ? [
+                      const Color(0xFF0F0C29),
+                      const Color(0xFF302B63),
+                      const Color(0xFF24243E),
+                    ]
+                    : [const Color(0xFFC2E9FB), const Color(0xFFA1C4FD)],
           ),
         ),
         child: Center(
@@ -97,15 +102,19 @@ class _LobbyScreenState extends State<LobbyScreen> {
                   padding: const EdgeInsets.all(32),
                   margin: const EdgeInsets.symmetric(horizontal: 20),
                   decoration: BoxDecoration(
-                    color: theme.cardColor.withOpacity(isDark ? 0.6 : 0.8),
+                    color: theme.cardColor.withValues(
+                      alpha: isDark ? 0.6 : 0.8,
+                    ),
                     borderRadius: BorderRadius.circular(24),
                     border: Border.all(
                       color:
-                          isDark ? Colors.white.withOpacity(0.1) : Colors.white,
+                          isDark
+                              ? Colors.white.withValues(alpha: 0.1)
+                              : Colors.white,
                     ),
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.black.withOpacity(0.1),
+                        color: Colors.black.withValues(alpha: 0.1),
                         blurRadius: 20,
                         offset: const Offset(0, 10),
                       ),
@@ -120,11 +129,28 @@ class _LobbyScreenState extends State<LobbyScreen> {
                         color: theme.colorScheme.secondary,
                       ),
                       const SizedBox(height: 16),
-                      Text(
-                        "Lobby: ${provider.roomId ?? '...'}",
-                        style: theme.textTheme.headlineSmall?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (provider.isLocked)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8.0),
+                              child: Icon(
+                                Icons.lock,
+                                color:
+                                    theme
+                                        .colorScheme
+                                        .error, // Or a visible color like Red/Orange
+                                size: 28,
+                              ),
+                            ),
+                          Text(
+                            "Lobby: ${provider.roomId ?? '...'}",
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 8),
                       Container(
@@ -135,8 +161,8 @@ class _LobbyScreenState extends State<LobbyScreen> {
                         decoration: BoxDecoration(
                           color:
                               provider.myId != null
-                                  ? Colors.green.withOpacity(0.2)
-                                  : Colors.orange.withOpacity(0.2),
+                                  ? Colors.green.withValues(alpha: 0.2)
+                                  : Colors.orange.withValues(alpha: 0.2),
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
@@ -166,13 +192,16 @@ class _LobbyScreenState extends State<LobbyScreen> {
                             vertical: 20,
                           ),
                           side: BorderSide(
-                            color: theme.colorScheme.primary.withOpacity(0.5),
+                            color: theme.colorScheme.primary.withValues(
+                              alpha: 0.5,
+                            ),
                           ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(16),
                           ),
-                          backgroundColor: theme.colorScheme.primary
-                              .withOpacity(0.05),
+                          backgroundColor: theme.colorScheme.primary.withValues(
+                            alpha: 0.05,
+                          ),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -236,12 +265,14 @@ class _LobbyScreenState extends State<LobbyScreen> {
                             backgroundColor:
                                 readyToEnter
                                     ? theme.colorScheme.primary
-                                    : Colors.grey.withOpacity(0.5),
+                                    : Colors.grey.withValues(alpha: 0.5),
                             foregroundColor: Colors.white,
                             elevation: readyToEnter ? 8 : 0,
                             shadowColor:
                                 readyToEnter
-                                    ? theme.colorScheme.primary.withOpacity(0.5)
+                                    ? theme.colorScheme.primary.withValues(
+                                      alpha: 0.5,
+                                    )
                                     : null,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(16),
@@ -249,6 +280,28 @@ class _LobbyScreenState extends State<LobbyScreen> {
                           ),
                         ),
                       ),
+
+                      if (isHost) ...[
+                        const SizedBox(height: 24),
+                        TextButton.icon(
+                          onPressed: () => _confirmDeleteRoom(provider),
+                          icon: const Icon(
+                            Icons.delete_forever,
+                            color: Colors.red,
+                          ),
+                          label: const Text(
+                            "Delete Room",
+                            style: TextStyle(color: Colors.red),
+                          ),
+                          style: TextButton.styleFrom(
+                            backgroundColor: Colors.red.withValues(alpha: 0.1),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 24,
+                              vertical: 12,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -301,7 +354,7 @@ class _LobbyScreenState extends State<LobbyScreen> {
       return Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: Colors.green.withOpacity(0.1),
+          color: Colors.green.withValues(alpha: 0.1),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(color: Colors.green),
         ),
@@ -325,7 +378,7 @@ class _LobbyScreenState extends State<LobbyScreen> {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.1),
+        color: color.withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: color),
       ),
@@ -351,7 +404,7 @@ class _LobbyScreenState extends State<LobbyScreen> {
     return Container(
       constraints: const BoxConstraints(maxHeight: 200),
       decoration: BoxDecoration(
-        color: theme.cardColor.withOpacity(0.5),
+        color: theme.cardColor.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(16),
       ),
       child: ListView.separated(
@@ -392,6 +445,37 @@ class _LobbyScreenState extends State<LobbyScreen> {
           );
         },
       ),
+    );
+  }
+
+  void _confirmDeleteRoom(RoomProvider provider) {
+    showDialog(
+      context: context,
+      builder:
+          (context) => AlertDialog(
+            title: const Text("Delete Room?"),
+            content: const Text(
+              "Are you sure you want to delete this room?\n\n"
+              "This will kick all participants and remove the room permanently.",
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text("Cancel"),
+              ),
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(context);
+                  provider.deleteRoom();
+                  // The helper in build (addPostFrameCallback) will pop us when room becomes null
+                },
+                child: const Text(
+                  "Delete",
+                  style: TextStyle(color: Colors.red),
+                ),
+              ),
+            ],
+          ),
     );
   }
 }

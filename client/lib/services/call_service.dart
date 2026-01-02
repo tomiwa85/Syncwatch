@@ -4,11 +4,13 @@ import 'package:socket_io_client/socket_io_client.dart' as IO;
 class CallService {
   final IO.Socket socket;
   final String myId;
-  RTCPeerConnection? _peerConnection;
+  Map<String, RTCPeerConnection> _peers = {};
   MediaStream? _localStream;
+  List<String> _participants = [];
 
-  // Callback for remote stream to update UI/Audio
-  Function(MediaStream)? onRemoteStream;
+  // Callbacks
+  Function(MediaStream, String)? onRemoteStream;
+  Function(List<String>)? onParticipantsChanged;
 
   CallService({required this.socket, required this.myId});
 
@@ -21,9 +23,13 @@ class CallService {
 
   void dispose() {
     _localStream?.dispose();
-    _peerConnection?.close();
+    for (var peer in _peers.values) {
+      peer.close();
+    }
+    _peers.clear();
+    _participants.clear();
     _localStream = null;
-    _peerConnection = null;
+    onParticipantsChanged?.call([]);
   }
 
   // Handle incoming signaling
@@ -38,97 +44,160 @@ class CallService {
     });
 
     socket.on('answer', (data) async {
-      await _handleAnswer(data['answer']);
+      await handleAnswerWithMessage(data['answer'], data['from']);
     });
 
     socket.on('ice_candidate', (data) async {
-      await _handleCandidate(data['candidate']);
+      await _handleCandidate(data['candidate'], data['from']);
     });
   }
 
   Future<void> joinCall(String roomId) async {
     // Broadcast I'm joining
+    // Broadcast I'm joining
     socket.emit('join_call', roomId);
   }
 
+  void leaveCall(String roomId) {
+    socket.emit('leave_call', roomId); // Notify server/others
+  }
+
   Future<void> _makeCall(String targetId) async {
-    _peerConnection = await createPeerConnection({
+    // If already connected/connecting, skip or close?
+    // Simple mesh: create new PC for every target
+    if (_peers.containsKey(targetId)) return;
+    if (_localStream == null) return; // Safeguard: Don't call if not in call
+
+    final pc = await createPeerConnection({
       'iceServers': [
         {'urls': 'stun:stun.l.google.com:19302'},
       ],
     });
 
-    _peerConnection!.onIceCandidate = (candidate) {
+    _peers[targetId] = pc;
+    _addParticipant(targetId);
+
+    pc.onIceCandidate = (candidate) {
       socket.emit('ice_candidate', {
         'candidate': candidate.toMap(),
         'to': targetId,
       });
     };
 
-    _peerConnection!.onTrack = (event) {
+    pc.onTrack = (event) {
       if (event.streams.isNotEmpty && onRemoteStream != null) {
-        onRemoteStream!(event.streams[0]);
+        onRemoteStream!(event.streams[0], targetId);
+      }
+    };
+
+    // Handle PC state changes for cleanup
+    pc.onConnectionState = (state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        _removeParticipant(targetId);
       }
     };
 
     _localStream?.getTracks().forEach((track) {
-      _peerConnection!.addTrack(track, _localStream!);
+      pc.addTrack(track, _localStream!);
     });
 
-    final offer = await _peerConnection!.createOffer();
-    await _peerConnection!.setLocalDescription(offer);
+    final offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
 
     socket.emit('offer', {'offer': offer.toMap(), 'to': targetId});
+  }
+
+  void _addParticipant(String id) {
+    if (!_participants.contains(id)) {
+      _participants.add(id);
+      onParticipantsChanged?.call(List.from(_participants));
+    }
+  }
+
+  void _removeParticipant(String id) {
+    if (_participants.contains(id)) {
+      _participants.remove(id);
+      _peers[id]?.close();
+      _peers.remove(id);
+      onParticipantsChanged?.call(List.from(_participants));
+    }
   }
 
   Future<void> _handleOffer(
     Map<String, dynamic> offerMap,
     String fromId,
   ) async {
-    _peerConnection = await createPeerConnection({
+    // If we already have a connection, we might be renegotiating or it's a glare.
+    // For simplicity, accept new offer.
+    if (_localStream == null) return; // Safeguard
+
+    final pc = await createPeerConnection({
       'iceServers': [
         {'urls': 'stun:stun.l.google.com:19302'},
       ],
     });
 
-    _peerConnection!.onIceCandidate = (candidate) {
+    _peers[fromId] = pc;
+    _addParticipant(fromId);
+
+    pc.onIceCandidate = (candidate) {
       socket.emit('ice_candidate', {
         'candidate': candidate.toMap(),
         'to': fromId,
       });
     };
 
-    _peerConnection!.onTrack = (event) {
+    pc.onTrack = (event) {
       if (event.streams.isNotEmpty && onRemoteStream != null) {
-        onRemoteStream!(event.streams[0]);
+        onRemoteStream!(event.streams[0], fromId);
+      }
+    };
+
+    pc.onConnectionState = (state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        _removeParticipant(fromId);
       }
     };
 
     _localStream?.getTracks().forEach((track) {
-      _peerConnection!.addTrack(track, _localStream!);
+      pc.addTrack(track, _localStream!);
     });
 
-    await _peerConnection!.setRemoteDescription(
+    await pc.setRemoteDescription(
       RTCSessionDescription(offerMap['sdp'], offerMap['type']),
     );
 
-    final answer = await _peerConnection!.createAnswer();
-    await _peerConnection!.setLocalDescription(answer);
+    final answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
 
     socket.emit('answer', {'answer': answer.toMap(), 'to': fromId});
   }
 
-  Future<void> _handleAnswer(Map<String, dynamic> answerMap) async {
-    if (_peerConnection != null) {
-      await _peerConnection!.setRemoteDescription(
+  // Re-write of setupListeners and handleAnswer/Candidate to include 'from'
+
+  Future<void> handleAnswerWithMessage(
+    Map<String, dynamic> answerMap,
+    String fromId,
+  ) async {
+    final pc = _peers[fromId];
+    if (pc != null) {
+      await pc.setRemoteDescription(
         RTCSessionDescription(answerMap['sdp'], answerMap['type']),
       );
     }
   }
 
-  Future<void> _handleCandidate(Map<String, dynamic> candidateMap) async {
-    if (_peerConnection != null) {
-      await _peerConnection!.addCandidate(
+  Future<void> _handleCandidate(
+    Map<String, dynamic> candidateMap,
+    String fromId,
+  ) async {
+    final pc = _peers[fromId];
+    if (pc != null) {
+      await pc.addCandidate(
         RTCIceCandidate(
           candidateMap['candidate'],
           candidateMap['sdpMid'],

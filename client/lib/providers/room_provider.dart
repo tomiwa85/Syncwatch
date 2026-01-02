@@ -27,6 +27,9 @@ class RoomProvider with ChangeNotifier {
   String? get hostId => _hostId;
   bool get isAmHost => _hostId != null && _hostId == myId;
 
+  bool _isLocked = false;
+  bool get isLocked => _isLocked;
+
   final List<Map<String, dynamic>> _messages = [];
   List<Map<String, dynamic>> get messages => _messages;
 
@@ -119,6 +122,10 @@ class RoomProvider with ChangeNotifier {
       _hostFileName = data['fileName'];
       _hostFileDuration = (data['fileDuration'] as num?)?.toInt() ?? 0;
 
+      final password = data['password'] as String?;
+      _isLocked = password != null && password.isNotEmpty;
+      print("DEBUG: Room locked? $_isLocked (Password: $password)");
+
       notifyListeners();
     });
 
@@ -204,27 +211,20 @@ class RoomProvider with ChangeNotifier {
     await _firestoreService.kickUser(_roomId!, userId);
   }
 
-  Future<void> leaveRoom() async {
-    if (_roomId != null && myId != null) {
-      final roomId = _roomId!;
+  Future<void> deleteRoom() async {
+    if (_roomId == null || _roomId!.isEmpty) return;
+    final idToDelete = _roomId!; // Capture locally
 
-      // Host Migration / Delete Logic
-      if (isAmHost) {
-        final otherMembers =
-            _members.where((u) => u['userId'] != myId).toList();
+    // 1. Delete from Firestore (handling users/chat subcollections there)
+    await _firestoreService.deleteRoom(idToDelete);
 
-        if (otherMembers.isNotEmpty) {
-          final nextHost = otherMembers.first['userId'];
-          await _firestoreService.assignNewHost(roomId, nextHost);
-        } else {
-          await _firestoreService.deleteRoom(roomId);
-        }
-      }
+    // 2. Clean up local state (similar to leaveRoom but without migration logic)
+    // We just need to reset everything. Calls to leaveRoom logic might try to update Firestore
+    // on a deleted doc, which is fine (fails or does nothing), but cleaner to just reset.
+    _clearLocalState();
+  }
 
-      await _firestoreService.leaveRoom(roomId, myId!);
-    }
-
-    // Clear subscriptions
+  void _clearLocalState() {
     _roomSub?.cancel();
     _chatSub?.cancel();
     _usersSub?.cancel();
@@ -244,8 +244,36 @@ class RoomProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  Future<List<String>> getRooms() async {
+  Future<void> leaveRoom() async {
+    if (_roomId != null && myId != null) {
+      final roomId = _roomId!;
+
+      // Host Migration / Delete Logic
+      if (isAmHost) {
+        final otherMembers =
+            _members.where((u) => u['userId'] != myId).toList();
+
+        if (otherMembers.isNotEmpty) {
+          final nextHost = otherMembers.first['userId'];
+          await _firestoreService.assignNewHost(roomId, nextHost);
+        } else {
+          // Persist the room, just remove the host so it can be reclaimed
+          await _firestoreService.removeHost(roomId);
+        }
+      }
+
+      await _firestoreService.leaveRoom(roomId, myId!);
+    }
+
+    _clearLocalState();
+  }
+
+  Future<List<Map<String, dynamic>>> getRooms() async {
     return _firestoreService.getActiveRooms();
+  }
+
+  Stream<List<Map<String, dynamic>>> getRoomsStream() {
+    return _firestoreService.getActiveRoomsStream();
   }
 
   @override

@@ -20,12 +20,24 @@ class PlayerScreen extends StatefulWidget {
 class _PlayerScreenState extends State<PlayerScreen> {
   late final Player player;
   late final VideoController controller;
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   final TextEditingController _chatController = TextEditingController();
 
   bool _isSyncing = false;
   bool _isDragging = false;
   double _dragValue = 0;
+
+  // New State for Notifications & Alerts
+  bool _hasUnreadMessages = false;
+  int _lastMessageCount = 0;
+  bool _showAlert = false;
+  String? _alertSender;
+  String? _alertMessage;
+  Timer? _alertTimer;
+
+  // Track previous members to detect when someone leaves
+  Map<String, String> _previousMembers = {};
 
   // Volume control
   double _volume = 100.0;
@@ -34,6 +46,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Timer? _driftTimer;
   Timer? _hideTimer;
   bool _showControls = true;
+  bool _allowExit = false;
+
+  final FocusNode _focusNode = FocusNode();
+  StreamSubscription? _playerSub;
 
   @override
   void initState() {
@@ -42,14 +58,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     controller = VideoController(player);
     _initPlayer();
     _startHideTimer();
-    // Enter fullscreen initially? Maybe not, let user decide.
-    // SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    // Request focus for keyboard shortcuts
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusNode.requestFocus();
+    });
   }
 
   void _startHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted && player.state.playing) {
+      if (mounted && _showControls && player.state.playing) {
         setState(() => _showControls = false);
       }
     });
@@ -61,13 +79,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _initPlayer() async {
-    await player.open(Media(widget.filePath));
+    _isSyncing = true; // Block updates during init
+
+    // 1. Open media BUT DO NOT AUTO-PLAY yet
+    await player.open(Media(widget.filePath), play: false);
     _volume = player.state.volume;
+
+    // 2. Sync to current Room State immediately
+    final provider = context.read<RoomProvider>();
+    if (provider.currentTime > 0) {
+      await player.seek(
+        Duration(milliseconds: (provider.currentTime * 1000).toInt()),
+      );
+    }
+
+    // 3. Set Play/Pause state based on Room
+    if (provider.isPlaying) {
+      await player.play();
+    }
+
+    _isSyncing = false; // Init done, unblock updates
+
     context.read<RoomProvider>().addListener(_onProviderUpdate);
 
-    player.stream.playing.listen((isPlaying) {
+    _playerSub = player.stream.playing.listen((isPlaying) {
       if (_isSyncing) return;
+      if (!mounted) return; // Prevent updates if widget is disposing
+
       final provider = context.read<RoomProvider>();
+      // Only send updates if we are the ones interacting (rudimentary check,
+      // ideally we rely on UI callbacks, but this covers internal player state changes)
+
+      // Crucial: check if the state actually differs to avoid feedback loops?
+      // For now, relies on _isSyncing being set by _onProviderUpdate for incoming changes.
+
       isPlaying
           ? provider.play(player.state.position.inMilliseconds / 1000)
           : provider.pause(player.state.position.inMilliseconds / 1000);
@@ -83,7 +128,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     _driftTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       final provider = context.read<RoomProvider>();
-      if (provider.hostId == provider.myId && player.state.playing) {
+      // Only Host pushes drift corrections
+      if (provider.isAmHost && player.state.playing) {
         provider.firestoreService.updatePlayback(
           provider.roomId!,
           true,
@@ -93,46 +139,92 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
-  // ... (Keep existing _onProviderUpdate, _sendMessage, _leaveRoom, _toggleMute, _setVolume)
-  // I will assume the user has the code context to know I'm skipping unchanged methods
-  // if I use multi_replace, but replace_file_content needs EXACT chunks.
-  // Since I am replacing the Class State start, I need to include methods if I overwrite them.
-  // Wait, I am replacing lines 20-725? That's the WHOLE class logic.
-  // I must be careful to include EVERYTHING.
-
-  // To avoid errors, I should probably target smaller chunks or rewrite the whole file carefully.
-  // The file is ~760 lines. `replace_file_content` has a limit but effectively supports large blocks.
-  // Let's rewrite the `build` method and `_buildControlBar` specifically, and `initState` separately if needed.
-  // Actually, I can use `multi_replace_file_content` to target specific areas.
-
-  // 1. `initState` & `Timer` logic (New)
-  // 2. `build` method (Revised for Overlays and AutoHide)
-  // 3. `_buildControlBar` (Remove Call Button, add Fullscreen)
-
-  // This tool call is just for `initState` and variables?
-  // No, the ReplacementContent above is partial. I should cancel and use `multi_replace`.
-  // Wait, I can't cancel. I must provide a valid tool call.
-  // I will produce a replace for the `initState` and variables section.
-
   void _onProviderUpdate() {
+    if (_isSyncing) return;
     final provider = context.read<RoomProvider>();
     if (provider.roomId == null) {
       if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
       return;
     }
+
+    // Initial Sync logic removed as per user request (was causing restart on rejoin fix)
+
+    // Check for Left Users
+    final currentMembers = {
+      for (var m in provider.members)
+        m['userId'] as String: m['username'] as String,
+    };
+
+    if (_previousMembers.isNotEmpty) {
+      final leftUserIds = _previousMembers.keys.toSet().difference(
+        currentMembers.keys.toSet(),
+      );
+      for (final userId in leftUserIds) {
+        if (userId == provider.myId) continue;
+        final username = _previousMembers[userId] ?? 'User';
+        _alertSender = "System";
+        _alertMessage = "$username left the room";
+        _showAlert = true;
+        _alertTimer?.cancel();
+        _alertTimer = Timer(const Duration(seconds: 4), () {
+          if (mounted) setState(() => _showAlert = false);
+        });
+      }
+    }
+    _previousMembers = currentMembers;
+
+    // Check for new messages
+    if (provider.messages.length > _lastMessageCount) {
+      final isDrawerOpen = _scaffoldKey.currentState?.isEndDrawerOpen ?? false;
+      if (provider.messages.isNotEmpty) {
+        final latestMsg = provider.messages.first;
+        final isMe = latestMsg['userId'] == provider.myId;
+        if (!isMe && !isDrawerOpen) {
+          _hasUnreadMessages = true;
+          final member = provider.members.firstWhere(
+            (m) => m['userId'] == latestMsg['userId'],
+            orElse: () => {'username': '?'},
+          );
+          _alertSender = member['username'] ?? 'User';
+          _alertMessage = latestMsg['message'] ?? '';
+          _showAlert = true;
+          _alertTimer?.cancel();
+          _alertTimer = Timer(const Duration(seconds: 4), () {
+            if (mounted) setState(() => _showAlert = false);
+          });
+        }
+      }
+    }
+    _lastMessageCount = provider.messages.length;
+
     if (provider.isPlaying != player.state.playing) {
       _isSyncing = true;
       provider.isPlaying ? player.play() : player.pause();
-      _isSyncing = false;
+      // Allow a small delay for state to settle? No, keep it sync.
+      // But _isSyncing = false immediately allows the listener to fire again if player.play() is async-ish in events.
+      // We'll keep it simple: Just set the state.
+      // Important: player.play() might be async, but we don't await here (void return).
+
+      // Delay unflagging slightly to prevent echo?
+      Future.delayed(
+        const Duration(milliseconds: 200),
+        () => _isSyncing = false,
+      );
     }
+
     final diff =
         (player.state.position.inMilliseconds / 1000) - provider.currentTime;
-    if (diff.abs() > 0.3 && provider.hostId != provider.myId) {
+    // Increased threshold to 3s to reduce jitter/fighting, assuming frequent drift updates correct it eventually.
+    if (diff.abs() > 3.0) {
       _isSyncing = true;
       player.seek(
         Duration(milliseconds: (provider.currentTime * 1000).toInt()),
       );
-      _isSyncing = false;
+      // Seek is definitely async, we want to block outgoing updates during seek.
+      Future.delayed(
+        const Duration(milliseconds: 500),
+        () => _isSyncing = false,
+      );
     }
     if (mounted) setState(() {});
   }
@@ -144,12 +236,31 @@ class _PlayerScreenState extends State<PlayerScreen> {
     setState(() {});
   }
 
-  void _leaveRoom() {
-    player.stop();
-    if (context.read<CallProvider>().isInCall) {
-      context.read<CallProvider>().leaveCall();
-    }
-    Navigator.of(context).pop();
+  Future<bool> _showExitConfirmation() async {
+    return await showDialog<bool>(
+          context: context,
+          builder:
+              (context) => AlertDialog(
+                title: const Text("Leave Room?"),
+                content: const Text(
+                  "Are you sure you want to leave the playback session?",
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text("Cancel"),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text(
+                      "Leave",
+                      style: TextStyle(color: Colors.red),
+                    ),
+                  ),
+                ],
+              ),
+        ) ??
+        false;
   }
 
   void _toggleMute() {
@@ -171,17 +282,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void dispose() {
     context.read<RoomProvider>().removeListener(_onProviderUpdate);
+    _playerSub?.cancel();
     player.dispose();
     _driftTimer?.cancel();
-    _hideTimer?.cancel(); // Cancel hide timer
+    _hideTimer?.cancel();
     _chatController.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
   void _pickSubtitle() async {
     FilePickerResult? result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
-      allowedExtensions: ['srt', 'vtt', 'ass', 'ssa'],
+      allowedExtensions: ['srt', 'vtt', 'ass', 'ssa', 'sub'],
     );
     if (result != null) {
       final path = result.files.single.path!;
@@ -194,32 +307,64 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  KeyEventResult _handleKey(KeyEvent event) {
-    // (Keep existing logic)
-    if (event is KeyDownEvent) {
-      final logicalKey = event.logicalKey;
-      final provider = context.read<RoomProvider>();
-      // Removed check: final isHost = provider.hostId == provider.myId;
-
-      // Allow ALL to control via keys
-      _userInteraction(); // Reset timer on keypress
-
-      if (logicalKey == LogicalKeyboardKey.arrowRight) {
-        player.seek(player.state.position + const Duration(seconds: 10));
-        return KeyEventResult.handled;
-      } else if (logicalKey == LogicalKeyboardKey.arrowLeft) {
-        player.seek(player.state.position - const Duration(seconds: 10));
-        return KeyEventResult.handled;
-      } else if (logicalKey == LogicalKeyboardKey.space) {
-        player.playOrPause();
-        return KeyEventResult.handled;
-      }
-    }
-    return KeyEventResult.ignored;
+  void _showTracksDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          title: const Text("Select Tracks"),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  "Subtitles",
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.folder_open),
+                  title: const Text("Load External Subtitle"),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _pickSubtitle();
+                  },
+                ),
+                ...player.state.tracks.subtitle.map((track) {
+                  return ListTile(
+                    title: Text(track.title ?? track.language ?? track.id),
+                    selected: player.state.track.subtitle == track,
+                    onTap: () {
+                      player.setSubtitleTrack(track);
+                      Navigator.pop(ctx);
+                    },
+                  );
+                }),
+                const Divider(),
+                const Text(
+                  "Audio",
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                ...player.state.tracks.audio.map((track) {
+                  return ListTile(
+                    title: Text(track.title ?? track.language ?? track.id),
+                    selected: player.state.track.audio == track,
+                    onTap: () {
+                      player.setAudioTrack(track);
+                      Navigator.pop(ctx);
+                    },
+                  );
+                }),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _handleDoubleTap(TapDownDetails details, double width) {
     _userInteraction();
+    _focusNode.requestFocus();
     final provider = context.read<RoomProvider>();
     final dx = details.localPosition.dx;
     if (dx < width * 0.35) {
@@ -227,20 +372,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
         0,
         player.state.duration.inMilliseconds,
       );
-      player.seek(Duration(milliseconds: newTime));
+      provider.seek(newTime / 1000);
     } else if (dx > width * 0.65) {
       final newTime = (player.state.position.inMilliseconds + 10000).clamp(
         0,
         player.state.duration.inMilliseconds,
       );
-      player.seek(Duration(milliseconds: newTime));
+      provider.seek(newTime / 1000);
     } else {
       player.playOrPause();
     }
   }
 
   void _handleTap(double width, double dx) {
-    // Toggle controls on single tap
+    _focusNode.requestFocus();
     setState(() {
       _showControls = !_showControls;
     });
@@ -251,7 +396,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return LayoutBuilder(
       builder: (context, constraints) {
         return MouseRegion(
-          onHover: (_) => _userInteraction(), // Show on mouse move
+          onHover: (_) => _userInteraction(),
           child: Stack(
             alignment: Alignment.center,
             children: [
@@ -276,6 +421,79 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  void _openChat() {
+    _userInteraction();
+    setState(() {
+      _hasUnreadMessages = false;
+      _showAlert = false;
+    });
+    _scaffoldKey.currentState?.openEndDrawer();
+  }
+
+  Widget _buildMessageAlert() {
+    if (_alertSender == null || _alertMessage == null) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      constraints: const BoxConstraints(maxWidth: 350),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.8),
+        borderRadius: BorderRadius.circular(30),
+        border: Border.all(color: Colors.white10, width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.5),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          CircleAvatar(
+            radius: 16,
+            backgroundColor: Theme.of(context).colorScheme.primary,
+            child: Text(
+              (_alertSender!.isNotEmpty ? _alertSender![0] : '?').toUpperCase(),
+              style: const TextStyle(
+                fontSize: 12,
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _alertSender!,
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _alertMessage!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<RoomProvider>();
@@ -283,109 +501,265 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    return Focus(
-      autofocus: true,
-      onKeyEvent: (node, event) {
-        if (FocusScope.of(context).focusedChild != null) {
-          return KeyEventResult.ignored;
+    return PopScope(
+      canPop: _allowExit,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+
+        if (_scaffoldKey.currentState?.isEndDrawerOpen ?? false) {
+          _scaffoldKey.currentState?.closeEndDrawer();
+          return;
         }
-        return _handleKey(event);
+
+        final shouldLeave = await _showExitConfirmation();
+
+        if (shouldLeave) {
+          // Cleanup
+          // 1. Stop listening to prevent sending "Pause" to server
+          _playerSub?.cancel();
+          // 2. Stop player locally so user doesn't hear audio after leaving
+          await player.stop();
+
+          if (context.mounted) {
+            if (context.read<CallProvider>().isInCall) {
+              context.read<CallProvider>().leaveCall();
+            }
+            setState(() => _allowExit = true);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              Navigator.of(context).pop();
+            });
+          }
+        }
       },
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final isLandscape = constraints.maxWidth > constraints.maxHeight;
-
-          return Scaffold(
-            backgroundColor: Colors.black,
-            endDrawer: Drawer(
-              // WIDER DRAWER IN LANDSCAPE (User Request)
-              width: isLandscape ? constraints.maxWidth * 0.45 : 300,
-              child: _buildChatArea(provider, theme, isDark, isHost),
-            ),
-            body: Stack(
-              children: [
-                // 1. VIDEO LAYER (Fullscreen)
-                Positioned.fill(
-                  child: Center(child: _buildVideoWithGestures(context)),
-                ),
-
-                // 2. OVERLAY ICONS (Chat & Call) - Top Right
-                // Auto-Hide wrapper
-                Positioned(
-                  top: 16,
-                  right: 16,
-                  child: AnimatedOpacity(
-                    opacity: _showControls ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 300),
-                    child: Row(
-                      children: [
-                        // CALL ICON
-                        Consumer<CallProvider>(
-                          builder: (context, callProvider, _) {
-                            final isInCall = callProvider.isInCall;
-                            return IconButton(
-                              icon: Icon(
-                                isInCall ? Icons.phone_in_talk : Icons.add_call,
-                                color: isInCall ? Colors.green : Colors.white,
-                              ),
-                              style: IconButton.styleFrom(
-                                backgroundColor: Colors.black54,
-                                padding: const EdgeInsets.all(12),
-                              ),
-                              tooltip: isInCall ? "Leave Call" : "Join Call",
-                              onPressed: () {
-                                _userInteraction();
-                                final roomId =
-                                    context.read<RoomProvider>().roomId;
-                                if (roomId == null) return;
-                                if (isInCall) {
-                                  callProvider.leaveCall();
-                                } else {
-                                  callProvider.joinCall(roomId);
-                                }
-                              },
-                            );
-                          },
-                        ),
-                        const SizedBox(width: 12),
-                        // CHAT ICON
-                        Builder(
-                          builder:
-                              (ctx) => IconButton(
-                                icon: const Icon(
-                                  Icons.chat_bubble,
-                                  color: Colors.white,
-                                ),
-                                style: IconButton.styleFrom(
-                                  backgroundColor: Colors.black54,
-                                  padding: const EdgeInsets.all(12),
-                                ),
-                                onPressed: () {
-                                  _userInteraction();
-                                  Scaffold.of(ctx).openEndDrawer();
-                                },
-                              ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // 3. BOTTOM CONTROLS
-                Positioned(
-                  bottom: 0,
-                  left: 0,
-                  right: 0,
-                  child: AnimatedOpacity(
-                    opacity: _showControls ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 300),
-                    child: _buildControlBar(isHost, isWide: isLandscape),
-                  ),
-                ),
-              ],
-            ),
-          );
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.space): () {
+            _userInteraction();
+            final provider = context.read<RoomProvider>();
+            if (provider.isPlaying) {
+              provider.pause(player.state.position.inMilliseconds / 1000);
+            } else {
+              provider.play(player.state.position.inMilliseconds / 1000);
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () {
+            _userInteraction();
+            player.seek(player.state.position + const Duration(seconds: 10));
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () {
+            _userInteraction();
+            player.seek(player.state.position - const Duration(seconds: 10));
+          },
         },
+        child: Focus(
+          focusNode: _focusNode,
+          autofocus: true,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isLandscape = constraints.maxWidth > constraints.maxHeight;
+
+              return Scaffold(
+                key: _scaffoldKey,
+                backgroundColor: Colors.black,
+                onEndDrawerChanged: (isOpen) {
+                  if (isOpen) {
+                    setState(() {
+                      _hasUnreadMessages = false;
+                      _showAlert = false;
+                    });
+                  }
+                },
+                endDrawer: Drawer(
+                  // WIDER DRAWER IN LANDSCAPE (User Request)
+                  width: isLandscape ? constraints.maxWidth * 0.45 : 300,
+                  child: _buildChatArea(provider, theme, isDark, isHost),
+                ),
+                body: Stack(
+                  children: [
+                    // 1. VIDEO LAYER (Fullscreen)
+                    Positioned.fill(
+                      child: Center(child: _buildVideoWithGestures(context)),
+                    ),
+
+                    // 2. INCOMING MESSAGE ALERT
+                    Positioned(
+                      top: 40,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: AnimatedOpacity(
+                          opacity: _showAlert ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 500),
+                          child: _buildMessageAlert(),
+                        ),
+                      ),
+                    ),
+
+                    // 3. OVERLAY ICONS (Chat & Call) - Top Right
+                    // Auto-Hide wrapper
+                    Positioned(
+                      top: 16,
+                      left: 16,
+                      child: AnimatedOpacity(
+                        opacity: _showControls ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 300),
+                        child: Row(
+                          children: [
+                            if (provider.isLocked)
+                              const Padding(
+                                padding: EdgeInsets.only(right: 8.0),
+                                child: Icon(Icons.lock, color: Colors.white70),
+                              ),
+                            Text(
+                              "Room: ${provider.roomId ?? '...'}",
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontWeight: FontWeight.bold,
+                                shadows: [
+                                  Shadow(blurRadius: 2, color: Colors.black),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    Positioned(
+                      top: 16,
+                      right: 16,
+                      child: AnimatedOpacity(
+                        opacity: _showControls ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 300),
+                        child: Row(
+                          children: [
+                            // CALL PARTICIPANTS & CONTROLS
+                            Consumer<CallProvider>(
+                              builder: (context, callProvider, _) {
+                                final isInCall = callProvider.isInCall;
+                                final roomProvider =
+                                    context.watch<RoomProvider>();
+                                final participants = callProvider.participants;
+
+                                return Row(
+                                  children: [
+                                    if (isInCall)
+                                      ...participants.map((uid) {
+                                        final member = roomProvider.members
+                                            .firstWhere(
+                                              (m) => m['userId'] == uid,
+                                              orElse: () => {'username': '?'},
+                                            );
+                                        final initial =
+                                            (member['username'] ?? '?')
+                                                .toString()
+                                                .substring(0, 1)
+                                                .toUpperCase();
+
+                                        return Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 8,
+                                          ),
+                                          child: CircleAvatar(
+                                            radius: 16,
+                                            backgroundColor: Colors.green,
+                                            child: Text(
+                                              initial,
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                                color: Colors.white,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }),
+
+                                    IconButton(
+                                      icon: Icon(
+                                        isInCall
+                                            ? Icons.call_end
+                                            : Icons.add_call,
+                                        color:
+                                            isInCall
+                                                ? Colors.red
+                                                : Colors.white,
+                                      ),
+                                      style: IconButton.styleFrom(
+                                        backgroundColor: Colors.black54,
+                                        padding: const EdgeInsets.all(12),
+                                      ),
+                                      tooltip:
+                                          isInCall ? "Leave Call" : "Join Call",
+                                      onPressed: () {
+                                        _userInteraction();
+                                        final roomId =
+                                            context.read<RoomProvider>().roomId;
+                                        if (roomId == null) return;
+                                        if (isInCall) {
+                                          callProvider.leaveCall();
+                                        } else {
+                                          callProvider.joinCall(roomId);
+                                        }
+                                      },
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
+                            const SizedBox(width: 12),
+                            // CHAT ICON
+                            Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.chat_bubble,
+                                    color: Colors.white,
+                                  ),
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: Colors.black54,
+                                    padding: const EdgeInsets.all(12),
+                                  ),
+                                  onPressed: _openChat,
+                                ),
+                                if (_hasUnreadMessages)
+                                  Positioned(
+                                    right: 0,
+                                    top: 0,
+                                    child: Container(
+                                      width: 12,
+                                      height: 12,
+                                      decoration: const BoxDecoration(
+                                        color: Colors.greenAccent,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    // 3. BOTTOM CONTROLS
+                    Positioned(
+                      bottom: 0,
+                      left: 0,
+                      right: 0,
+                      child: AnimatedOpacity(
+                        opacity: _showControls ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 300),
+                        child: _buildControlBar(isHost, isWide: isLandscape),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
       ),
     );
   }
@@ -414,8 +788,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     horizontal: 16,
                     vertical: 12,
                   ),
-                  color: theme.colorScheme.surfaceContainerHighest.withOpacity(
-                    0.3,
+                  color: theme.colorScheme.surfaceContainerHighest.withValues(
+                    alpha: 0.3,
                   ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -539,7 +913,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   boxShadow: [
                     BoxShadow(
                       blurRadius: 10,
-                      color: Colors.black.withOpacity(0.1),
+                      color: Colors.black.withValues(alpha: 0.1),
                     ),
                   ],
                 ),
@@ -559,7 +933,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           enabledBorder: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(24),
                             borderSide: BorderSide(
-                              color: theme.colorScheme.primary.withOpacity(0.5),
+                              color: theme.colorScheme.primary.withValues(
+                                alpha: 0.5,
+                              ),
                               width: 1.5,
                             ),
                           ),
@@ -639,7 +1015,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 iconSize: 32,
                 color: Colors.redAccent,
                 tooltip: 'Leave Room',
-                onPressed: _leaveRoom,
+                onPressed: () => Navigator.maybePop(context),
               ),
 
               const SizedBox(width: 16),
@@ -679,7 +1055,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         onChangeEnd: (v) {
                           _isDragging = false;
                           _userInteraction();
-                          player.seek(Duration(milliseconds: v.toInt()));
+                          // Shared Seek
+                          context.read<RoomProvider>().seek(v / 1000);
                         },
                         onChanged: (v) => setState(() => _dragValue = v),
                       ),
@@ -708,7 +1085,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 icon: const Icon(Icons.closed_caption),
                 color: Colors.white70,
                 tooltip: "Add Subtitles",
-                onPressed: _pickSubtitle,
+                onPressed: _showTracksDialog,
               ),
 
               const SizedBox(width: 8),

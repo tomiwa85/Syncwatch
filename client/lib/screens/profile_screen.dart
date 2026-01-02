@@ -60,6 +60,80 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  Future<void> _deleteAccount() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        final controller = TextEditingController();
+        return AlertDialog(
+          title: const Text("Delete Account?"),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                "This action is irreversible. All your data will be permanently deleted.",
+                style: TextStyle(color: Colors.red),
+              ),
+              const SizedBox(height: 16),
+              const Text("Type 'DELETE' to confirm:"),
+              const SizedBox(height: 8),
+              TextField(
+                controller: controller,
+                decoration: const InputDecoration(
+                  border: OutlineInputBorder(),
+                  hintText: 'DELETE',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text("Cancel"),
+            ),
+            TextButton(
+              onPressed: () {
+                if (controller.text == 'DELETE') {
+                  Navigator.pop(context, true);
+                }
+              },
+              child: const Text(
+                "Confirm Delete",
+                style: TextStyle(color: Colors.red),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirm == true) {
+      try {
+        // Leave room first if in one
+        final provider = context.read<RoomProvider>();
+        if (provider.roomId != null) {
+          await provider.leaveRoom();
+        }
+
+        await context.read<RoomProvider>().firestoreService.deleteAccount();
+
+        if (mounted) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "Error deleting account: $e. You may need to re-login.",
+              ),
+            ),
+          );
+        }
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final themeProvider = Provider.of<ThemeProvider>(context);
@@ -95,8 +169,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   end: Alignment.bottomRight,
                   colors:
                       isDark
-                          ? [const Color(0xFF1A1A2E), const Color(0xFF16213E)]
-                          : [const Color(0xFFE0EAFC), const Color(0xFFCFDEF3)],
+                          ? [
+                            const Color(0xFF0F0C29),
+                            const Color(0xFF302B63),
+                            const Color(0xFF24243E),
+                          ]
+                          : [const Color(0xFFC2E9FB), const Color(0xFFA1C4FD)],
                 ),
               ),
             ),
@@ -165,12 +243,51 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 icon: const Icon(Icons.logout),
                                 label: const Text("Sign Out"),
                                 style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.red.withOpacity(0.1),
+                                  backgroundColor: Colors.red.withValues(
+                                    alpha: 0.1,
+                                  ),
                                   foregroundColor: Colors.red,
                                   elevation: 0,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 24,
                                     vertical: 12,
+                                  ),
+                                ),
+                              ),
+
+                              // Delete Account Section
+                              const SizedBox(height: 32),
+                              Divider(color: Colors.red.withOpacity(0.3)),
+                              const SizedBox(height: 16),
+                              Text(
+                                "Danger Zone",
+                                style: TextStyle(
+                                  color: Colors.red.withOpacity(0.8),
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              SizedBox(
+                                width: double.infinity,
+                                child: OutlinedButton.icon(
+                                  onPressed: _deleteAccount,
+                                  icon: const Icon(
+                                    Icons.delete_forever,
+                                    size: 20,
+                                  ),
+                                  label: const Text("Delete Account"),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.red,
+                                    side: BorderSide(
+                                      color: Colors.red.withOpacity(0.5),
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 16,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
                                   ),
                                 ),
                               ),

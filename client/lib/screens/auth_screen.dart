@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/theme_provider.dart';
+import '../services/socket_service.dart';
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -147,6 +149,61 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
+  void _showServerSettings(BuildContext context) async {
+    final prefs = await SharedPreferences.getInstance();
+    final currentUrl = prefs.getString('server_url') ?? 'http://localhost:3000';
+    final urlController = TextEditingController(text: currentUrl);
+
+    if (!mounted) return;
+
+    showDialog(
+      context: context,
+      builder:
+          (context) => AlertDialog(
+            title: const Text("Server Connection"),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  "To connect on a real device, use Ngrok or a public URL.",
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: urlController,
+                  decoration: const InputDecoration(
+                    labelText: "Socket Server URL",
+                    border: OutlineInputBorder(),
+                    hintText: "https://your-ngrok-url.app",
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text("Cancel"),
+              ),
+              ElevatedButton(
+                onPressed: () async {
+                  await prefs.setString(
+                    'server_url',
+                    urlController.text.trim(),
+                  );
+                  // ignore: use_build_context_synchronously
+                  Navigator.pop(context);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text("Server URL Updated. Please Restart App."),
+                    ),
+                  );
+                },
+                child: const Text("Save"),
+              ),
+            ],
+          ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final themeProvider = Provider.of<ThemeProvider>(context);
@@ -203,7 +260,9 @@ class _AuthScreenState extends State<AuthScreen> {
                       Container(
                         padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
-                          color: theme.colorScheme.primary.withOpacity(0.1),
+                          color: theme.colorScheme.primary.withValues(
+                            alpha: 0.1,
+                          ),
                           shape: BoxShape.circle,
                         ),
                         child: Icon(
@@ -214,6 +273,15 @@ class _AuthScreenState extends State<AuthScreen> {
                           color: theme.colorScheme.primary,
                         ),
                       ),
+
+                      const SizedBox(height: 16),
+                      // Server Settings (Dev)
+                      IconButton(
+                        icon: const Icon(Icons.settings),
+                        tooltip: 'Server Settings',
+                        onPressed: () => _showServerSettings(context),
+                      ),
+
                       const SizedBox(height: 24),
 
                       Text(
